@@ -31,8 +31,9 @@ It allows the vanity pet **Bananas** (ID 23234) to act as an immersive auto-loot
 
 ## Configuration
 - `PetLoot.Enable`: Enable/Disable the module.
-- `PetLoot.PetId`: The NPC ID of the looting pet (default: 23234).
+- `PetLoot.PetId`: The NPC ID of the looting pet (default: 23234). `0` accepts any vanity pet.
 - `PetLoot.Radius`: Maximum distance for looting (default: 50.0 yards).
+- `PetLoot.RespectLootOwner`: In a group that is not on Free For All, only take gold and ordinary items from corpses assigned to the pet owner (default: 1).
 
 ## License
 Released under the [GNU AGPL v3 license](LICENSE).

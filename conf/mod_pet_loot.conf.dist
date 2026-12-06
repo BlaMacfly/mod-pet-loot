@@ -19,6 +19,7 @@ PetLoot.Enable = 1
 #    PetLoot.PetId
 #        Description: The Entry ID of the NPC mascot (Vanity Pet) that will perform the looting.
 #                     23234 is "Bananas" (TCG Monkey Pet).
+#                     0 accepts any vanity pet.
 #        Default:     23234
 
 PetLoot.PetId = 23234
@@ -29,3 +30,13 @@ PetLoot.PetId = 23234
 #        Default:     50.0
 
 PetLoot.Radius = 50.0
+
+#
+#    PetLoot.RespectLootOwner
+#        Description: In a group that is not on Free For All, only take gold and ordinary items
+#                     from corpses assigned to the pet's owner. Corpses assigned to another
+#                     member are left for that member (rolls are still started).
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled, the pet takes everything it can)
+
+PetLoot.RespectLootOwner = 1
