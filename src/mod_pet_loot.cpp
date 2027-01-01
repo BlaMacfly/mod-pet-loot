@@ -15,7 +15,6 @@
 #include "WorldPacket.h"
 #include "WorldSession.h"
 
-#include <set>
 #include <vector>
 
 // Configuration class to store module settings
@@ -31,16 +30,14 @@ public:
     bool Enabled;
     uint32 PetId;
     float Radius;
-
-    // Prevents the pet from starting group loot rolls multiple times
-    // for the same creature corpse.
-    std::set<ObjectGuid> GroupLootStarted;
+    bool RespectLootOwner;
 
     void Load()
     {
         Enabled = sConfigMgr->GetOption<bool>("PetLoot.Enable", true);
         PetId = sConfigMgr->GetOption<uint32>("PetLoot.PetId", 23234); // Default: Bananas
         Radius = sConfigMgr->GetOption<float>("PetLoot.Radius", 50.0f);
+        RespectLootOwner = sConfigMgr->GetOption<bool>("PetLoot.RespectLootOwner", true);
     }
 };
 
@@ -68,55 +65,48 @@ public:
 
         pet->HandleEmoteCommand(EMOTE_ONESHOT_LOOT);
 
-        // Fill loot if empty
-        if (victim->loot.items.empty() && victim->loot.gold == 0 && victim->loot.quest_items.empty())
+        // The core generates the loot when the creature dies, so it is never
+        // refilled here: an empty corpse simply dropped nothing.
+        if (!victim->HasDynamicFlag(UNIT_DYNFLAG_LOOTABLE) || !player->isAllowedToLoot(victim))
         {
-            if (auto cTemplate = victim->GetCreatureTemplate())
-            {
-                bool personal = (player->GetGroup() == nullptr);
-                victim->loot.FillLoot(cTemplate->lootid, LootTemplates_Creature, player, personal);
-            }
+            pet->GetMotionMaster()->MoveFollow(player, 1.0f, 0.0f);
+            return true;
         }
-
-        // Mark corpse loot as already initialized.
-        // This must be done even if FillLoot was not called,
-        // otherwise manual looting will start group rolls again.
-        victim->loot.loot_type = LOOT_CORPSE;
 
         Group* group = player->GetGroup();
         LootMethod lootMethod = group ? group->GetLootMethod() : FREE_FOR_ALL;
 
-        // Trigger group loot system once.
-        if (group && lootMethod != FREE_FOR_ALL)
+        // Like Player::SendLoot, LOOT_NONE marks a corpse nobody opened yet,
+        // which is when the group rolls have to be started.
+        if (victim->loot.loot_type == LOOT_NONE && group)
         {
-            auto& startedLoots = PetLootConfig::instance()->GroupLootStarted;
-
-            if (!startedLoots.count(victim->GetGUID()))
+            switch (lootMethod)
             {
-                switch (lootMethod)
-                {
-                    case GROUP_LOOT:
-                        group->GroupLoot(&victim->loot, victim);
-                        break;
-
-                    case NEED_BEFORE_GREED:
-                        group->NeedBeforeGreed(&victim->loot, victim);
-                        break;
-
-                    case MASTER_LOOT:
-                        group->MasterLoot(&victim->loot, victim);
-                        break;
-
-                    default:
-                        break;
-                }
-
-                startedLoots.insert(victim->GetGUID());
+                case GROUP_LOOT:
+                    group->GroupLoot(&victim->loot, victim);
+                    break;
+                case NEED_BEFORE_GREED:
+                    group->NeedBeforeGreed(&victim->loot, victim);
+                    break;
+                case MASTER_LOOT:
+                    group->MasterLoot(&victim->loot, victim);
+                    break;
+                default:
+                    break;
             }
         }
 
+        victim->loot.loot_type = LOOT_CORPSE;
+
+        // Gold and ordinary items of a corpse assigned to another group member
+        // are left for that member.
+        bool ownsCorpse = !group || lootMethod == FREE_FOR_ALL ||
+                          !PetLootConfig::instance()->RespectLootOwner ||
+                          !victim->loot.roundRobinPlayer ||
+                          victim->loot.roundRobinPlayer == player->GetGUID();
+
         // Handle Gold
-        if (uint32 gold = victim->loot.gold)
+        if (uint32 gold = ownsCorpse ? victim->loot.gold : 0)
         {
             victim->loot.NotifyMoneyRemoved();
 
@@ -188,6 +178,17 @@ public:
             if (lootItem.is_blocked)
                 continue;
 
+            // Free-for-all and conditional items are per player, the rest
+            // belongs to the corpse owner.
+            if (!ownsCorpse && !lootItem.freeforall && lootItem.conditions.empty())
+                continue;
+
+            // StoreLootItem closes whatever loot window the player has open
+            // when it refuses an item, so filter those out beforehand.
+            if (!lootItem.AllowedForPlayer(player, victim->loot.sourceWorldObjectGUID) ||
+                (lootItem.rollWinnerGUID && lootItem.rollWinnerGUID != player->GetGUID()))
+                continue;
+
             // Skip items allocated to other players (round-robin / master loot).
             const AllowedLooterSet& allowed = lootItem.GetAllowedLooters();
             if (!allowed.empty() && !allowed.count(player->GetGUID()))
@@ -200,9 +201,7 @@ public:
         // Cleanup corpse visual and decay if empty
         if (victim->loot.isLooted())
         {
-            PetLootConfig::instance()->GroupLootStarted.erase(victim->GetGUID());
-
-            victim->RemoveFlag(UNIT_DYNAMIC_FLAGS, UNIT_DYNFLAG_LOOTABLE);
+            victim->RemoveDynamicFlag(UNIT_DYNFLAG_LOOTABLE);
             victim->AllLootRemovedFromCorpse();
         }
 
@@ -232,39 +231,45 @@ public:
 class PetLootPlayerScript : public PlayerScript
 {
 public:
-    PetLootPlayerScript() : PlayerScript("PetLootPlayerScript") { }
+    PetLootPlayerScript() : PlayerScript("PetLootPlayerScript", { PLAYERHOOK_ON_CREATURE_KILL_CREDIT }) { }
 
-    void OnPlayerCreatureKill(Player* killer, Creature* victim) override
+    // Fires once per creature whoever landed the killing blow, so every group
+    // member with a loot pet out gets served, not only the killer.
+    void OnPlayerCreatureKillCredit(Player* player, Creature* victim) override
     {
-        ProcessPetLoot(killer, victim);
-    }
+        if (!PetLootConfig::instance()->Enabled || !player || !victim)
+            return;
 
-    void OnPlayerCreatureKilledByPet(Player* petOwner, Creature* victim) override
-    {
-        ProcessPetLoot(petOwner, victim);
+        Group* group = player->GetGroup();
+        if (!group)
+        {
+            ProcessPetLoot(player, victim);
+            return;
+        }
+
+        for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* member = itr->GetSource())
+                ProcessPetLoot(member, victim);
     }
 
 private:
     void ProcessPetLoot(Player* player, Creature* victim)
     {
-        if (!PetLootConfig::instance()->Enabled)
+        if (!player->IsInWorld() || player->GetMap() != victim->GetMap())
             return;
 
-        if (!player || !victim)
-            return;
-
-        // Check if the player has the required vanity pet (Bananas) summoned
+        // Check if the player has the required vanity pet summoned (PetId 0 accepts any)
         ObjectGuid critterGuid = player->GetCritterGUID();
         if (critterGuid.IsEmpty())
             return;
 
+        uint32 petId = PetLootConfig::instance()->PetId;
         Creature* critter = ObjectAccessor::GetCreature(*player, critterGuid);
-        if (!critter || critter->GetEntry() != PetLootConfig::instance()->PetId)
+        if (!critter || (petId && critter->GetEntry() != petId))
             return;
 
         // Distance check between player and victim
-        float dist = player->GetDistance(victim);
-        if (dist > PetLootConfig::instance()->Radius)
+        if (player->GetDistance(victim) > PetLootConfig::instance()->Radius)
             return;
 
         // Visual: Pet moves to the corpse
